@@ -100,6 +100,46 @@ export function activate(context: vscode.ExtensionContext) {
         if (e.affectsConfiguration('kairos.pythonPath')) updateStatusBar();
     });
 
+    // ── Comando: undo causale dalla riga del cursore ─────────────────────
+    // Disfa l'ultima azione eseguita su quella riga e tutto cio' che ne
+    // dipende (azioni successive del thread, partner dei rendez-vous, rami dei
+    // par); i thread indipendenti restano dove sono. Prima mostra che cosa
+    // verra' disfatto e chiede conferma.
+    const undoCausal = vscode.commands.registerCommand(
+        'kairos.undoCausal',
+        async () => {
+            const session = vscode.debug.activeDebugSession;
+            const editor  = vscode.window.activeTextEditor;
+            if (!session || session.type !== 'kairos' || !editor) {
+                vscode.window.showWarningMessage('Kairos: no active Kairos debug session');
+                return;
+            }
+            const line = editor.selection.active.line + 1;
+            const threadId = (vscode.debug as any).activeStackItem?.threadId;
+            try {
+                const pv = await session.customRequest('kairos.previewCausal', { threadId, line });
+                if (pv && pv.undo && pv.undo.length) {
+                    const what = pv.undo
+                        .map((u: any) => `${u.name}: line${u.lines.length === 1 ? '' : 's'} ${u.lines.join(', ')}`)
+                        .join('; ');
+                    const keep = (pv.unchanged || []).map((u: any) => u.name).join(', ');
+                    const msg = `Undo causally from line ${line}? ${what}` +
+                                (keep ? `. Unchanged: ${keep}` : '') +
+                                (pv.ok === false && pv.error ? `. Not possible now: ${pv.error}` : '');
+                    const ok = await vscode.window.showInformationMessage(msg, { modal: true }, 'Undo');
+                    if (ok !== 'Undo') return;
+                } else if (pv && pv.ok === false) {
+                    vscode.window.showWarningMessage(`Kairos: ${pv.error}`);
+                    return;
+                }
+                const r = await session.customRequest('kairos.undoCausal', { threadId, line });
+                if (r && r.error) vscode.window.showWarningMessage(`Kairos: ${r.error}`);
+            } catch (e: any) {
+                vscode.window.showErrorMessage(`Kairos: causal undo failed: ${e.message || e}`);
+            }
+        }
+    );
+
     // ── Factory DAP ──────────────────────────────────────────────────────
     const factory = new KairosDebugAdapterDescriptorFactory();
     const configProvider = new KairosDebugConfigurationProvider();
@@ -108,6 +148,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.debug.registerDebugConfigurationProvider('kairos', configProvider),
         selectInterpreter,
         selectRoot,
+        undoCausal,
         statusBar,
     );
 }

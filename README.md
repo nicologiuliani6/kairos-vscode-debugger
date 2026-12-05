@@ -4,6 +4,7 @@ VS Code support for [Kairos](https://github.com/nicologiuliani6/kairos), the rev
 
 - breakpoints, step, continue;
 - **Step Back** and **Reverse Continue**: a step back runs the inverse of the previous instruction inside the Kairos interpreter (a completed `call` or `par` is undone as a whole, a `show` is undone by printing again);
+- **Threads and causal undo**: every branch of a `par` is a thread in the Call Stack view, stepped forward and back on its own; stepping back over a rendez-vous undoes both halves, or is refused (naming the partner's lines) if the partner went further. **Kairos: Undo causally from this line** (editor context menu while debugging) undoes the last action on that line and everything that depends on it, after showing what will be undone; independent threads stay where they are. Custom DAP requests: `kairos.undoCausal` and `kairos.previewCausal` (`{threadId, line}`);
 - variables of the current frame, updated at every step;
 - program output in the Debug Console.
 

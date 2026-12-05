@@ -113,8 +113,28 @@
       {
         "command": "kairos.selectRoot",
         "title": "Kairos: Select project root"
+      },
+      {
+        "command": "kairos.undoCausal",
+        "title": "Kairos: Undo causally from this line",
+        "enablement": "inDebugMode && debugType == 'kairos'"
       }
-    ]
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "kairos.undoCausal",
+          "when": "inDebugMode && debugType == 'kairos' && editorLangId == 'kairos'",
+          "group": "kairos@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "kairos.undoCausal",
+          "when": "inDebugMode && debugType == 'kairos'"
+        }
+      ]
+    }
   },
   "scripts": {
     "compile": "tsc -p ./",

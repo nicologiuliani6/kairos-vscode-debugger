@@ -58,6 +58,17 @@ let vm_debug_dump_json_ext:         (dbg: any, out: Buffer, sz: number)   => num
 let vm_debug_get_output_fd:         (dbg: any)                            => number;
 let vm_debug_output_ext:            (dbg: any, out: Buffer, sz: number)   => number;
 let vm_debug_error_ext:             (dbg: any, out: Buffer, sz: number)   => number;
+/* Thread e undo causale (un thread per ramo di par, id da 1 = main) */
+let vm_debug_step_thread:           (dbg: any, tid: number)               => number;
+let vm_debug_step_back_thread:      (dbg: any, tid: number)               => number;
+let vm_debug_undo_causal_line:      (dbg: any, tid: number, line: number) => number;
+let vm_debug_find_action:           (dbg: any, tid: number, line: number) => number;
+let vm_debug_find_action_thread:    (dbg: any, tid: number, line: number) => number;
+let vm_debug_causal_preview_json_ext:(dbg: any, tid: number, idx: number, out: Buffer, sz: number) => number;
+let vm_debug_threads_json_ext:      (dbg: any, out: Buffer, sz: number)   => number;
+let vm_debug_vars_json_thread_ext:  (dbg: any, tid: number, out: Buffer, sz: number) => number;
+let vm_debug_focus_thread:          (dbg: any)                            => number;
+let vm_debug_report_ext:            (dbg: any, out: Buffer, sz: number)   => number;
 
 function loadLib() {
     log('Carico libvm_dap.so da: ' + LIB_PATH);
@@ -86,6 +97,16 @@ function loadLib() {
         vm_debug_get_output_fd         = lib.func('int   vm_debug_get_output_fd(void*)');
         vm_debug_output_ext            = lib.func('int   vm_debug_output_ext(void*, void*, int)');
         vm_debug_error_ext             = lib.func('int   vm_debug_error_ext(void*, void*, int)');
+        vm_debug_step_thread           = lib.func('int   vm_debug_step_thread(void*, int)');
+        vm_debug_step_back_thread      = lib.func('int   vm_debug_step_back_thread(void*, int)');
+        vm_debug_undo_causal_line      = lib.func('int   vm_debug_undo_causal_line(void*, int, int)');
+        vm_debug_find_action           = lib.func('int   vm_debug_find_action(void*, int, int)');
+        vm_debug_find_action_thread    = lib.func('int   vm_debug_find_action_thread(void*, int, int)');
+        vm_debug_causal_preview_json_ext = lib.func('int vm_debug_causal_preview_json_ext(void*, int, int, void*, int)');
+        vm_debug_threads_json_ext      = lib.func('int   vm_debug_threads_json_ext(void*, void*, int)');
+        vm_debug_vars_json_thread_ext  = lib.func('int   vm_debug_vars_json_thread_ext(void*, int, void*, int)');
+        vm_debug_focus_thread          = lib.func('int   vm_debug_focus_thread(void*)');
+        vm_debug_report_ext            = lib.func('int   vm_debug_report_ext(void*, void*, int)');
         log('Funzioni caricate OK');
     } catch (e: any) {
         log('ERRORE func binding: ' + e.message);
@@ -338,7 +359,30 @@ class KairosDebugSession extends LoggingDebugSession {
         // Evita duplicati: in DAP_MODE la VM può esporre lo stesso output sia via pipe
         // che via out_buf. Preferiamo SEMPRE la pipe; out_buf viene usato solo come
         // fallback a fine esecuzione se la pipe non ha consegnato nulla.
-        this.sendEvent(new StoppedEvent(reason, 1));
+        // Si ferma tutto il programma: il thread mostrato e' quello in focus
+        // (chi ha fatto il passo o ha incontrato il breakpoint).
+        let tid = 1;
+        try { tid = this.dbg ? (vm_debug_focus_thread(this.dbg) || 1) : 1; } catch { tid = 1; }
+        const ev = new StoppedEvent(reason, tid) as DebugProtocol.StoppedEvent;
+        ev.body.allThreadsStopped = true;
+        this.sendEvent(ev);
+    }
+
+    /* Errore (passo rifiutato, ...) e resoconto (che cosa e' stato disfatto,
+       thread che aspetta il partner) dell'ultimo comando, in Debug Console. */
+    private reportLastCommand() {
+        if (!this.dbg) return;
+        const buf = Buffer.alloc(8192);
+        let n = vm_debug_error_ext(this.dbg, buf, buf.length);
+        if (n > 0) this.sendOutput(buf.toString('utf-8', 0, Math.min(n, buf.length - 1)) + '\n', 'console');
+        const rb = Buffer.alloc(8192);
+        n = vm_debug_report_ext(this.dbg, rb, rb.length);
+        if (n > 0) this.sendOutput(rb.toString('utf-8', 0, n) + '\n', 'console');
+    }
+
+    private invalidateState() {
+        this.sendEvent(new InvalidatedEvent(['variables', 'registers']));
+        this.sendEvent(new InvalidatedEvent(['stacks', 'threads'] as any));
     }
 
     // Flush sincrono del buffer VM (fallback anti-race a fine esecuzione).
@@ -493,6 +537,7 @@ class KairosDebugSession extends LoggingDebugSession {
         _args:    DebugProtocol.ContinueArguments
     ) {
         log('continueRequest');
+        response.body = { allThreadsContinued: true };
         this.sendResponse(response);
         const state = this.getState();
         if (this.breakpoints.has(state.line)) {
@@ -555,13 +600,15 @@ class KairosDebugSession extends LoggingDebugSession {
     /* ── Next (F10) ── */
     protected nextRequest(
         response: DebugProtocol.NextResponse,
-        _args:    DebugProtocol.NextArguments
+        args:     DebugProtocol.NextArguments
     ) {
         this.sendResponse(response);
-        log('vm_debug_step');
+        log(`vm_debug_step_thread ${args.threadId}`);
         let line: number;
         try {
-            line = vm_debug_step(this.dbg);
+            // passo del solo thread scelto; gli altri restano dove sono
+            line = vm_debug_step_thread(this.dbg, args.threadId || 1);
+            this.reportLastCommand();
             log(`step ritorna: ${line}`);
         } catch (e: any) {
             log('CRASH step: ' + e.message);
@@ -577,20 +624,29 @@ class KairosDebugSession extends LoggingDebugSession {
     }
 
     private reportStepBackRefusal() {
-        const buf = Buffer.alloc(1024);
-        const n = vm_debug_error_ext(this.dbg, buf, buf.length);
-        if (n > 0) this.sendOutput(buf.toString('utf-8', 0, n) + '\n', 'console');
+        this.reportLastCommand();
+    }
+
+    /* ── stepIn / stepOut: come next, sul thread scelto ── */
+    protected stepInRequest(response: DebugProtocol.StepInResponse, args: DebugProtocol.StepInArguments) {
+        this.nextRequest(response as DebugProtocol.NextResponse, { threadId: args.threadId });
+    }
+
+    protected stepOutRequest(response: DebugProtocol.StepOutResponse, args: DebugProtocol.StepOutArguments) {
+        this.nextRequest(response as DebugProtocol.NextResponse, { threadId: args.threadId });
     }
 
     /* ── StepBack ── */
     protected stepBackRequest(
         response: DebugProtocol.StepBackResponse,
-        _args:    DebugProtocol.StepBackArguments
+        args:     DebugProtocol.StepBackArguments
     ) {
-        log('vm_debug_step_back');
+        log(`vm_debug_step_back_thread ${args.threadId}`);
         let line: number;
         try {
-            line = vm_debug_step_back(this.dbg);
+            // l'ultima azione del thread scelto; un rendez-vous si disfa
+            // insieme al partner, o si rifiuta se il partner e' andato oltre
+            line = vm_debug_step_back_thread(this.dbg, args.threadId || 1);
             log(`step_back ritorna: ${line}`);
         } catch (e: any) {
             log('CRASH step_back: ' + e.message);
@@ -601,8 +657,7 @@ class KairosDebugSession extends LoggingDebugSession {
         // passo non era possibile resta fermo e ne spiega il motivo.
         this.reportStepBackRefusal();
         this.sendResponse(response);
-        this.sendEvent(new InvalidatedEvent(['variables', 'registers']));
-        this.sendEvent(new InvalidatedEvent(['stacks']));
+        this.invalidateState();
         this.emitStopped('step');
     }
 
@@ -630,18 +685,26 @@ class KairosDebugSession extends LoggingDebugSession {
 
     /* ── Threads ── */
     protected threadsRequest(response: DebugProtocol.ThreadsResponse) {
-        response.body = { threads: [new Thread(1, 'main')] };
+        const ths = this.getThreads();
+        response.body = {
+            threads: ths.length
+                ? ths.map(t => new Thread(t.id, `${t.name} (${t.state}, line ${t.line})`))
+                : [new Thread(1, 'main')]
+        };
         this.sendResponse(response);
     }
 
     /* ── StackTrace ── */
     protected stackTraceRequest(
         response: DebugProtocol.StackTraceResponse,
-        _args:    DebugProtocol.StackTraceArguments
+        args:     DebugProtocol.StackTraceArguments
     ) {
-        const state = this.getState();
+        // Un frame per thread: il suo id e' quello del thread, cosi' scopes e
+        // variables sanno di chi sono.
+        const th    = this.getThreads().find(t => t.id === args.threadId);
+        const state = th ? { line: th.line, frame: th.frame } : this.getState();
         const src   = new Source(path.basename(this.sourceFile), this.sourceFile);
-        const frame = new StackFrame(0, state.frame, src, state.line);
+        const frame = new StackFrame(th ? th.id : 1, state.frame, src, state.line);
         response.body = { stackFrames: [frame], totalFrames: 1 };
         this.sendResponse(response);
     }
@@ -649,18 +712,18 @@ class KairosDebugSession extends LoggingDebugSession {
     /* ── Scopes ── */
     protected scopesRequest(
         response: DebugProtocol.ScopesResponse,
-        _args:    DebugProtocol.ScopesArguments
+        args:     DebugProtocol.ScopesArguments
     ) {
-        response.body = { scopes: [new Scope('Locals', 1, false)] };
+        response.body = { scopes: [new Scope('Locals', args.frameId || 1, false)] };
         this.sendResponse(response);
     }
 
     /* ── Variables ── */
     protected variablesRequest(
         response: DebugProtocol.VariablesResponse,
-        _args:    DebugProtocol.VariablesArguments
+        args:     DebugProtocol.VariablesArguments
     ) {
-        const vars = this.getVariables();
+        const vars = this.getVariables(args.variablesReference || 0);
         response.body = {
             variables: vars.map(v => ({
                 name:               v.name,
@@ -730,14 +793,86 @@ class KairosDebugSession extends LoggingDebugSession {
         }
     }
 
-    /* ── Helper: variabili ── */
-    private getVariables(): any[] {
+    /* ── Helper: variabili (del frame del thread tid, se dato) ── */
+    private getVariables(tid: number = 0): any[] {
         if (!this.dbg) return [];
         try {
+            if (tid > 0) {
+                return JSON.parse(this.readJson((d, out, sz) => vm_debug_vars_json_thread_ext(d, tid, out, sz)));
+            }
             return JSON.parse(this.readJson(vm_debug_vars_json_ext));
         } catch {
             return [];
         }
+    }
+
+    /* ── Helper: thread vivi (main e i rami dei par in corso) ── */
+    private getThreads(): { id: number; name: string; state: string; line: number; frame: string }[] {
+        if (!this.dbg) return [];
+        try {
+            return JSON.parse(this.readJson(vm_debug_threads_json_ext));
+        } catch {
+            return [];
+        }
+    }
+
+    /* ── Richieste DAP custom ──
+       kairos.undoCausal    {threadId?, line}: disfa l'ultima azione eseguita
+                            alla riga (nel thread dato, o nel primo che l'ha
+                            eseguita) e tutto cio' che ne dipende; gli altri
+                            thread restano com'erano.
+       kairos.previewCausal {threadId?, line}: che cosa disferebbe, senza
+                            disfare nulla (JSON della VM nel body). */
+    protected customRequest(command: string, response: DebugProtocol.Response, args: any) {
+        if (!this.dbg) {
+            this.sendErrorResponse(response, 1, 'no debug session');
+            return;
+        }
+        const line = Number(args?.line || 0);
+        const tid  = Number(args?.threadId || 0);
+        if (command === 'kairos.previewCausal') {
+            const th = vm_debug_find_action_thread(this.dbg, tid, line);
+            if (!th) {
+                response.body = { ok: false, error: `no executed action at line ${line}` };
+            } else {
+                const idx = vm_debug_find_action(this.dbg, th, line);
+                try {
+                    response.body = JSON.parse(this.readJson(
+                        (d, out, sz) => vm_debug_causal_preview_json_ext(d, th, idx, out, sz)));
+                } catch (e: any) {
+                    response.body = { ok: false, error: e.message };
+                }
+            }
+            this.sendResponse(response);
+            return;
+        }
+        if (command === 'kairos.undoCausal') {
+            log(`vm_debug_undo_causal_line tid=${tid} line=${line}`);
+            const errBuf = Buffer.alloc(8192);
+            let r: number;
+            try {
+                r = vm_debug_undo_causal_line(this.dbg, tid, line);
+            } catch (e: any) {
+                this.sendErrorResponse(response, 1, `causal undo: ${e.message}`);
+                return;
+            }
+            const n = vm_debug_error_ext(this.dbg, errBuf, errBuf.length);
+            const err = n > 0 ? errBuf.toString('utf-8', 0, Math.min(n, errBuf.length - 1)) : '';
+            const rb = Buffer.alloc(8192);
+            const rn = vm_debug_report_ext(this.dbg, rb, rb.length);
+            const report = rn > 0 ? rb.toString('utf-8', 0, rn) : '';
+            response.body = { ok: !err, line: r, error: err, report };
+            this.sendResponse(response);
+            this.reportLastCommand();
+            if (r < 0) {
+                this.sendEvent(new TerminatedEvent());
+                return;
+            }
+            this.invalidateState();
+            this.emitStopped('step');
+            return;
+        }
+        super.customRequest(command, response, args);
     }
 }
 
